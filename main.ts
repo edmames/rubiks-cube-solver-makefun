@@ -559,11 +559,15 @@ function buildPruningTables(): void {
 // whole ten-cube set stays well inside a minute on a fixed amount of work.
 const PHASE1_NODE_BUDGET = 2_000_000;
 const PHASE2_NODE_BUDGET = 2_000_000;
+// A more generous allowance while no phase-one solution has been found yet, so
+// that a cube whose heuristic underrates it still gets an answer.
+const PHASE1_SEEK_BUDGET = 8_000_000;
 const MAX_PHASE1_DEPTH = 20;
 const MAX_PHASE2_DEPTH = 18;
 
 let phase1Nodes = 0;
 let phase2Nodes = 0;
+let phase1Solutions = 0;
 let exhausted = false;
 let bestLength = Number.POSITIVE_INFINITY;
 let bestMoves: number[] = [];
@@ -598,7 +602,7 @@ function phase1Search(
   sink: Phase1Sink,
 ): void {
   phase1Nodes++;
-  if (phase1Nodes > PHASE1_NODE_BUDGET && bestLength < Number.POSITIVE_INFINITY) {
+  if (phase1Nodes > (bestLength < Number.POSITIVE_INFINITY ? PHASE1_NODE_BUDGET : PHASE1_SEEK_BUDGET)) {
     exhausted = true;
     return;
   }
@@ -676,6 +680,7 @@ const permScratch = new Int8Array(8);
 const permScratch4 = new Int8Array(4);
 
 function handlePhase1Solution(phase1Length: number): void {
+  phase1Solutions++;
   if (exhausted) return;
 
   let state = startState;
@@ -717,21 +722,28 @@ function solve(start: Cubie): number[] {
   bestMoves = [];
   phase1Nodes = 0;
   phase2Nodes = 0;
+  phase1Solutions = 0;
   exhausted = false;
 
   const twist = getTwist(start);
   const flip = getFlip(start);
   const slice = getSlice(start);
 
-  const lower = phase1Heuristic(twist, flip, slice);
-  // The optimal phase-one length, one and two moves more: each longer phase one
-  // is a fresh set of candidates whose phase two is still searched to a minimum.
-  const deepest = Math.min(lower + 2, MAX_PHASE1_DEPTH);
+  // The two pruning tables bound the phase-one length from below but are not
+  // exact, so climb until a phase-one solution really turns up, then keep
+  // climbing for two more levels to widen the pool of candidates. Every
+  // candidate still gets its phase two searched down to a minimum.
+  const heuristicDepth = phase1Heuristic(twist, flip, slice);
+  let solvedAt = -1;
 
-  for (let length = lower; length <= deepest; length++) {
+  for (let length = heuristicDepth; length <= MAX_PHASE1_DEPTH; length++) {
     if (exhausted) break;
     if (length >= bestLength) break;
+    if (solvedAt >= 0 && length > solvedAt + 2) break;
+
+    const before = phase1Solutions;
     phase1Search(twist, flip, slice, length, -1, 0, handlePhase1Solution);
+    if (solvedAt < 0 && phase1Solutions > before) solvedAt = length;
   }
 
   return bestMoves;
