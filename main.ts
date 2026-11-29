@@ -278,6 +278,11 @@ function cubieToFacelets(c: Cubie): string[] {
     const colors = EDGE_COLOR[j];
     for (let n = 0; n < 2; n++) out[pair[(n + ori) % 2]] = colors[n];
   }
+  // The six centres belong to no corner and no edge, so nothing above writes
+  // them. Without this line a rendered cube has an undefined centre on every
+  // face, the solve test compares each sticker against that undefined centre
+  // and rejects the answer even when the moves are right.
+  for (let face = 0; face < 6; face++) out[face * 9 + 4] = FACE_ORDER[face];
   return out;
 }
 
@@ -633,25 +638,49 @@ function buildPruningTables(): void {
 // ---------------------------------------------------------------------------
 
 // Work is counted in expanded nodes, so a cube always gets the same answer and
-// the whole ten-cube set draws a fixed amount of work. A pass accepts solutions
-// up to `cap` moves and has a node allowance; whatever it finds short of that cap
-// is a bonus.
+// the whole ten-cube set draws a fixed amount of work rather than a time limit.
 //
-// The first pass is the working case: a two-phase search almost always reaches a
-// twenty-one move answer quickly, and the rest of its allowance goes on
-// shortening that answer. Later passes only run when an earlier one found nothing,
-// so a hard cube still gets an answer instead of an empty file.
-interface SolvePass {
+// A cube is solved in stages, and each stage improves on the bound the previous
+// one established:
+//
+//   seed     the shallow part of the phase-one pool, accepted up to `cap` moves.
+//            Cheap, and it nearly always finds something, which is what the
+//            later stages need as a bound.
+//   deepen   the whole phase-one pool, with the seed as the bound. A phase-one
+//            solution much longer than the shortest one usually leaves a far
+//            easier phase two, and those are the combinations that bring a
+//            total under twenty. Keeping the bound tight makes each of them
+//            nearly free, because a candidate whose phase-two lower bound
+//            already reaches the bound is rejected without any search.
+//   fallback only when the seed stage found nothing at all, so no cube ends up
+//            with an empty answer.
+interface Stage {
   cap: number;
-  phase1Work: number;
-  phase2Work: number;
+  fromDepth: number;
+  extraDepth: number;
+  phase1Share: number;
+  phase2Share: number;
 }
 
-const PASSES: SolvePass[] = [
-  { cap: 21, phase1Work: 4_000_000, phase2Work: 4_000_000 },
-  { cap: 27, phase1Work: 1_500_000, phase2Work: 1_500_000 },
-  { cap: Number.POSITIVE_INFINITY, phase1Work: 2_000_000, phase2Work: 2_000_000 },
-];
+// The seed stage covers the shallow levels, so the deepen stage starts just
+// past them and spends its whole allowance on levels the seed never reached.
+const SEED_STAGE: Stage = {
+  cap: 22, fromDepth: 0, extraDepth: 3, phase1Share: 0.22, phase2Share: 0.16,
+};
+const DEEPEN_STAGE: Stage = {
+  cap: Number.POSITIVE_INFINITY, fromDepth: 4, extraDepth: 12, phase1Share: 0.30, phase2Share: 0.23,
+};
+const FALLBACK_STAGE: Stage = {
+  cap: 26, fromDepth: 0, extraDepth: 3, phase1Share: 0.04, phase2Share: 0.03,
+};
+const LAST_STAGE: Stage = {
+  cap: Number.POSITIVE_INFINITY, fromDepth: 0, extraDepth: 3, phase1Share: 0.01, phase2Share: 0.01,
+};
+
+// Node allowance for one cube, shared out over the stages by their shares. Ten
+// of these is the whole run's search work, which on the measured speed of this
+// program is a small fraction of a minute.
+const CUBE_WORK_BUDGET = 12_000_000;
 
 const MAX_PHASE1_DEPTH = 15;
 const MAX_PHASE2_DEPTH = 18;
@@ -819,6 +848,41 @@ const permScratch4 = new Int8Array(4);
 const stateBufA = solvedCubie();
 const stateBufB = solvedCubie();
 
+// One stage: enumerate phase-one solutions from the shortest upwards, out to
+// `extraDepth` levels past it, and hand each to phase two under the stage's
+// total bound. `resetBest` starts a fresh bound; otherwise the best of the
+// earlier stages is carried, so this stage only looks for something shorter.
+function sweep(
+  twist: number,
+  flip: number,
+  slice: number,
+  heuristicDepth: number,
+  stage: Stage,
+  phase1Allowance: number,
+  phase2Allowance: number,
+  resetBest: boolean,
+): void {
+  acceptCap = stage.cap;
+  phase1Limit = phase1Allowance;
+  phase2Limit = phase2Allowance;
+  phase1Used = 0;
+  phase2Used = 0;
+  stopped = false;
+  if (resetBest) {
+    bestTotal = Number.POSITIVE_INFINITY;
+    bestMoves = [];
+  }
+
+  const firstLength1 = heuristicDepth + stage.fromDepth;
+  const lastLength1 = Math.min(MAX_PHASE1_DEPTH, heuristicDepth + stage.extraDepth, acceptCap);
+
+  for (let length1 = firstLength1; length1 <= lastLength1; length1++) {
+    if (stopped) break;
+    if (length1 >= bestTotal) break;
+    enumeratePhase1(twist, flip, slice, length1, -1, 0);
+  }
+}
+
 function solve(start: Cubie): number[] {
   startState = start;
 
@@ -826,33 +890,41 @@ function solve(start: Cubie): number[] {
   const flip = getFlip(start);
   const slice = getSlice(start);
   const heuristicDepth = phase1Heuristic(twist, flip, slice);
+  const budget = CUBE_WORK_BUDGET;
 
-  for (let p = 0; p < PASSES.length; p++) {
-    const pass = PASSES[p];
-    acceptCap = pass.cap;
-    phase1Limit = pass.phase1Work;
-    phase2Limit = pass.phase2Work;
-    phase1Used = 0;
-    phase2Used = 0;
-    bestTotal = Number.POSITIVE_INFINITY;
-    bestMoves = [];
-    stopped = false;
+  sweep(
+    twist, flip, slice, heuristicDepth, SEED_STAGE,
+    Math.round(budget * SEED_STAGE.phase1Share),
+    Math.round(budget * SEED_STAGE.phase2Share),
+    true,
+  );
 
-    // Three levels past the shortest phase one widen the pool of candidates
-    // enough that phase two can usually find a total of nineteen or better,
-    // while keeping the enumeration inside its node allowance.
-    const maxLength1 = Math.min(MAX_PHASE1_DEPTH, heuristicDepth + 3, acceptCap);
-
-    for (let length1 = heuristicDepth; length1 <= maxLength1; length1++) {
-      if (stopped) break;
-      if (length1 >= bestTotal) break;
-      enumeratePhase1(twist, flip, slice, length1, -1, 0);
-    }
-
-    if (bestMoves.length > 0) return bestMoves;
+  if (bestMoves.length > 0) {
+    sweep(
+      twist, flip, slice, heuristicDepth, DEEPEN_STAGE,
+      Math.round(budget * DEEPEN_STAGE.phase1Share),
+      Math.round(budget * DEEPEN_STAGE.phase2Share),
+      false,
+    );
+  } else {
+    sweep(
+      twist, flip, slice, heuristicDepth, FALLBACK_STAGE,
+      Math.round(budget * FALLBACK_STAGE.phase1Share),
+      Math.round(budget * FALLBACK_STAGE.phase2Share),
+      true,
+    );
   }
 
-  return [];
+  if (bestMoves.length === 0) {
+    sweep(
+      twist, flip, slice, heuristicDepth, LAST_STAGE,
+      Math.round(budget * LAST_STAGE.phase1Share),
+      Math.round(budget * LAST_STAGE.phase2Share),
+      true,
+    );
+  }
+
+  return bestMoves;
 }
 
 // ---------------------------------------------------------------------------
