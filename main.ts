@@ -661,27 +661,36 @@ interface Stage {
   extraDepth: number;
   phase1Share: number;
   phase2Share: number;
+  promiseSlack: number;
 }
 
 const INCUMBENT_STAGE: Stage = {
-  cap: 24, fromDepth: 0, extraDepth: 3, phase1Share: 0.36, phase2Share: 0.34,
+  cap: 24, fromDepth: 0, extraDepth: 3, phase1Share: 0.24, phase2Share: 0.24, promiseSlack: 3,
 };
 const FALLBACK_STAGE: Stage = {
-  cap: 27, fromDepth: 0, extraDepth: 3, phase1Share: 0.14, phase2Share: 0.12,
+  cap: 27, fromDepth: 0, extraDepth: 3, phase1Share: 0.08, phase2Share: 0.06, promiseSlack: 2,
 };
 const DEEPEN_STAGE: Stage = {
-  cap: Number.POSITIVE_INFINITY, fromDepth: 2, extraDepth: 12, phase1Share: 0.12, phase2Share: 0.06,
+  cap: Number.POSITIVE_INFINITY, fromDepth: 2, extraDepth: 13,
+  phase1Share: 0.28, phase2Share: 0.12, promiseSlack: 0,
 };
 const LAST_STAGE: Stage = {
-  cap: Number.POSITIVE_INFINITY, fromDepth: 0, extraDepth: 3, phase1Share: 0.01, phase2Share: 0.01,
+  cap: Number.POSITIVE_INFINITY, fromDepth: 0, extraDepth: 4,
+  phase1Share: 0.02, phase2Share: 0.02, promiseSlack: 0,
 };
+
+// A candidate whose phase-two lower bound is this low is solved to its proven
+// minimum rather than only as far as the acceptance cap reaches: its total is
+// worth knowing even when it runs past the cap, because it is a real bound and
+// the deepen sweep then shortens it.
+const PROMISING_PHASE2 = 10;
 
 // Node allowance for one cube, and for the whole run. A cube gets what is left
 // divided over what is left to do, so a longer input cannot overrun the run's
 // share either; ten cubes draw at most their own allowance each.
-const PREFERRED_CUBE_WORK = 26_000_000;
-const MIN_CUBE_WORK = 6_000_000;
-const TOTAL_WORK_BUDGET = 260_000_000;
+const PREFERRED_CUBE_WORK = 32_000_000;
+const MIN_CUBE_WORK = 8_000_000;
+const TOTAL_WORK_BUDGET = 340_000_000;
 
 const MAX_PHASE1_DEPTH = 15;
 const MAX_PHASE2_DEPTH = 18;
@@ -692,6 +701,8 @@ let totalNodes = 0;
 let phase1Limit = 0;
 let phase2Limit = 0;
 let acceptCap = Number.POSITIVE_INFINITY;
+let callCap = Number.POSITIVE_INFINITY;
+let promiseSlack = 0;
 let stopped = false;
 let bestTotal = Number.POSITIVE_INFINITY;
 let bestMoves: number[] = [];
@@ -782,7 +793,13 @@ function considerCandidate(phase1Length: number): void {
   const slicePerm = permIndex(permScratch4, 4);
 
   const lower = phase2Heuristic(cornerPerm, edgePerm, slicePerm);
-  const limit = Math.min(MAX_PHASE2_DEPTH, acceptCap - phase1Length, bestTotal - 1 - phase1Length);
+  const slack = lower <= PROMISING_PHASE2 ? promiseSlack : 0;
+  const limit = Math.min(
+    MAX_PHASE2_DEPTH,
+    acceptCap - phase1Length + slack,
+    bestTotal - 1 - phase1Length,
+    callCap - phase1Length,
+  );
   if (limit < lower) return;
 
   const lastFace = phase1Length > 0 ? MOVE_FACE[phase1Path[phase1Length - 1]] : -1;
@@ -855,7 +872,8 @@ const stateBufB = solvedCubie();
 // One sweep: enumerate phase-one solutions from `fromDepth` past the shortest
 // onwards, and hand each to phase two under the stage's total bound.
 // `resetBest` starts a fresh bound; otherwise the best of the earlier sweeps is
-// carried, so this one only looks for something shorter.
+// carried, so this one only looks for something shorter. `capLimit` is the
+// caller's own ceiling on the total, used by the tightening passes.
 function sweep(
   twist: number,
   flip: number,
@@ -863,9 +881,12 @@ function sweep(
   heuristicDepth: number,
   stage: Stage,
   budget: number,
+  capLimit: number,
   resetBest: boolean,
 ): void {
-  acceptCap = stage.cap;
+  acceptCap = Math.min(stage.cap, capLimit);
+  callCap = capLimit;
+  promiseSlack = stage.promiseSlack;
   phase1Limit = Math.round(budget * stage.phase1Share);
   phase2Limit = Math.round(budget * stage.phase2Share);
   phase1Used = 0;
@@ -886,7 +907,7 @@ function sweep(
   }
 }
 
-function solve(start: Cubie, budget: number): number[] {
+function solve(start: Cubie, budget: number, capLimit: number): number[] {
   startState = start;
 
   const twist = getTwist(start);
@@ -894,25 +915,71 @@ function solve(start: Cubie, budget: number): number[] {
   const slice = getSlice(start);
   const heuristicDepth = phase1Heuristic(twist, flip, slice);
 
-  sweep(twist, flip, slice, heuristicDepth, INCUMBENT_STAGE, budget, true);
+  sweep(twist, flip, slice, heuristicDepth, INCUMBENT_STAGE, budget, capLimit, true);
 
   // A cube the incumbent sweep could not settle gets a properly funded pass at
   // a longer cap, rather than the token allowance that left one cube empty.
   if (bestMoves.length === 0) {
-    sweep(twist, flip, slice, heuristicDepth, FALLBACK_STAGE, budget, true);
+    sweep(twist, flip, slice, heuristicDepth, FALLBACK_STAGE, budget, capLimit, true);
   }
 
   // Whatever produced the bound, the deeper phase-one levels are always tried
   // against it: that is where the short totals come from.
   if (bestMoves.length > 0) {
-    sweep(twist, flip, slice, heuristicDepth, DEEPEN_STAGE, budget, false);
+    sweep(twist, flip, slice, heuristicDepth, DEEPEN_STAGE, budget, capLimit, false);
   }
 
   if (bestMoves.length === 0) {
-    sweep(twist, flip, slice, heuristicDepth, LAST_STAGE, budget, true);
+    sweep(twist, flip, slice, heuristicDepth, LAST_STAGE, budget, capLimit, true);
   }
 
   return bestMoves;
+}
+
+// Three replays of a candidate on the input cube: the cubie model the search
+// ran on, its rendering, and the sticker permutations. A candidate that fails
+// any of them is dropped rather than written out.
+function solutionIsValid(facelets: string[], start: Cubie, moves: number[]): boolean {
+  const cubie = applyMovesToCubie(start, moves);
+  if (!isSolvedCubie(cubie)) return false;
+  if (!faceletsAreSolved(cubieToFacelets(cubie))) return false;
+  return faceletsAreSolved(applyMovesToFacelets(facelets, moves));
+}
+
+// Deterministic shortening. Solving the cube one move away and putting that move
+// back in front is another solution of this cube: the eighteen neighbours are
+// eighteen different states, so their answers are a different set of sequences.
+// The cap is set below the incumbent, so the search itself only ever looks for
+// something that beats it, and each improvement is verified before it replaces
+// the incumbent.
+function shortenByPreMoves(
+  facelets: string[],
+  start: Cubie,
+  incumbent: number[],
+  budget: number,
+): number[] {
+  const perMove = Math.max(1, Math.round(budget / 18));
+  const neighbour = solvedCubie();
+  let best = incumbent;
+
+  for (let p = 0; p < 18; p++) {
+    const cap = best.length - 2;
+    if (cap <= 0) break;
+
+    multiplyInto(neighbour, start, MOVE_CUBE[p]);
+    const rest = solve(neighbour, perMove, cap);
+    if (rest.length === 0) continue;
+
+    const candidate = new Array<number>(rest.length + 1);
+    candidate[0] = p;
+    for (let i = 0; i < rest.length; i++) candidate[i + 1] = rest[i];
+
+    if (candidate.length >= best.length) continue;
+    if (!solutionIsValid(facelets, start, candidate)) continue;
+    best = candidate;
+  }
+
+  return best;
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,12 +1087,15 @@ const VIEWS: View[] = [
   { rotation: 2, inverse: true },
 ];
 
-// The plain view carries the guarantee, so it gets half the cube's allowance:
-// that keeps its incumbent sweep at the four million nodes each way that the
-// old pass had, with the rest for the longer cap and the deepen sweep. The
-// other views share what is left, which is what they need to be competitive
-// in the shortest-answer chase.
-const PLAIN_VIEW_SHARE = 0.5;
+// The views share the cube's allowance evenly, with the plain view only a
+// little ahead: a wide pool of independent searches is worth more than one deep
+// one, and every view now gets enough phase-one depth to reach the levels where
+// a long phase one meets a short phase two. The pre-move pass takes a slice of
+// its own, and the guarantee pass only runs if every view came back empty.
+const PLAIN_VIEW_SHARE = 0.25;
+const VIEW_SHARE_OF_CUBE = 0.66;
+const PRE_MOVE_SHARE_OF_CUBE = 0.30;
+const GUARANTEE_SHARE_OF_CUBE = 0.12;
 
 function viewBudget(budget: number, index: number): number {
   if (index === 0) return Math.round(budget * PLAIN_VIEW_SHARE);
@@ -1043,7 +1113,7 @@ function solveView(start: Cubie, view: View, budget: number): number[] {
     state = rotated;
   }
 
-  const found = solve(state, budget);
+  const found = solve(state, budget, Number.POSITIVE_INFINITY);
   if (found.length === 0) return [];
 
   const unrotated = view.rotation >= 0
@@ -1118,24 +1188,29 @@ function solveCubeText(raw: string, budget: number): number[] {
   const start = faceletsToCubie(facelets);
   if (start === null || !isSolvable(start)) return [];
 
+  const viewWork = Math.round(budget * VIEW_SHARE_OF_CUBE);
   let bestLength = Number.POSITIVE_INFINITY;
   let answer: number[] = [];
 
   for (let v = 0; v < VIEWS.length; v++) {
-    const candidate = solveView(start, VIEWS[v], viewBudget(budget, v));
+    const candidate = solveView(start, VIEWS[v], viewBudget(viewWork, v));
     if (candidate.length === 0 || candidate.length >= bestLength) continue;
-
-    // Three replays of the candidate on the input cube: the cubie model the
-    // search ran on, its rendering, and the sticker permutations. A view whose
-    // move relabelling were wrong would fail here, leaving the answer from
-    // another view standing rather than writing a sequence that does not solve.
-    const cubie = applyMovesToCubie(start, candidate);
-    if (!isSolvedCubie(cubie)) continue;
-    if (!faceletsAreSolved(cubieToFacelets(cubie))) continue;
-    if (!faceletsAreSolved(applyMovesToFacelets(facelets, candidate))) continue;
-
+    if (!solutionIsValid(facelets, start, candidate)) continue;
     bestLength = candidate.length;
     answer = candidate;
+  }
+
+  // Every view came back empty: run the plain state once more on an allowance
+  // of its own at a permissive cap, so even a perverse cube gets an answer.
+  if (answer.length === 0) {
+    const fallback = solve(start, Math.round(budget * GUARANTEE_SHARE_OF_CUBE), 30);
+    if (fallback.length > 0 && solutionIsValid(facelets, start, fallback)) answer = fallback;
+  }
+
+  if (answer.length > 0) {
+    answer = shortenByPreMoves(
+      facelets, start, answer, Math.round(budget * PRE_MOVE_SHARE_OF_CUBE),
+    );
   }
 
   return answer;
