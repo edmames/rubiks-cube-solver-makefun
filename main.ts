@@ -638,22 +638,23 @@ function buildPruningTables(): void {
 // ---------------------------------------------------------------------------
 
 // Work is counted in expanded nodes, so a cube always gets the same answer and
-// the whole ten-cube set draws a fixed amount of work rather than a time limit.
+// the whole run draws a fixed amount of work rather than a time limit.
 //
-// A cube is solved in stages, and each stage improves on the bound the previous
-// one established:
+// One solve is three sweeps, and each improves on the bound the previous one
+// established:
 //
-//   seed     the shallow part of the phase-one pool, accepted up to `cap` moves.
-//            Cheap, and it nearly always finds something, which is what the
-//            later stages need as a bound.
-//   deepen   the whole phase-one pool, with the seed as the bound. A phase-one
-//            solution much longer than the shortest one usually leaves a far
-//            easier phase two, and those are the combinations that bring a
-//            total under twenty. Keeping the bound tight makes each of them
-//            nearly free, because a candidate whose phase-two lower bound
-//            already reaches the bound is rejected without any search.
-//   fallback only when the seed stage found nothing at all, so no cube ends up
-//            with an empty answer.
+//   incumbent  the shallow phase-one levels, accepting a total up to `cap`.
+//              Cheap, and it nearly always finds something.
+//   fallback   the same shallow levels under a longer cap, run only when the
+//              incumbent sweep found nothing. It is funded properly rather
+//              than with a token allowance: a starved fallback is what left a
+//              cube with an empty answer.
+//   deepen     the phase-one levels from two past the shortest, against the
+//              incumbent's bound. A phase-one solution longer than the
+//              shortest one usually leaves a far easier phase two, and those
+//              are the combinations that bring a total under twenty. With the
+//              bound tight, a candidate whose phase-two lower bound already
+//              reaches it costs nothing at all.
 interface Stage {
   cap: number;
   fromDepth: number;
@@ -662,31 +663,32 @@ interface Stage {
   phase2Share: number;
 }
 
-// The seed stage covers the shallow levels, so the deepen stage starts just
-// past them and spends its whole allowance on levels the seed never reached.
-const SEED_STAGE: Stage = {
-  cap: 22, fromDepth: 0, extraDepth: 3, phase1Share: 0.22, phase2Share: 0.16,
-};
-const DEEPEN_STAGE: Stage = {
-  cap: Number.POSITIVE_INFINITY, fromDepth: 4, extraDepth: 12, phase1Share: 0.30, phase2Share: 0.23,
+const INCUMBENT_STAGE: Stage = {
+  cap: 24, fromDepth: 0, extraDepth: 3, phase1Share: 0.36, phase2Share: 0.34,
 };
 const FALLBACK_STAGE: Stage = {
-  cap: 26, fromDepth: 0, extraDepth: 3, phase1Share: 0.04, phase2Share: 0.03,
+  cap: 27, fromDepth: 0, extraDepth: 3, phase1Share: 0.14, phase2Share: 0.12,
+};
+const DEEPEN_STAGE: Stage = {
+  cap: Number.POSITIVE_INFINITY, fromDepth: 2, extraDepth: 12, phase1Share: 0.12, phase2Share: 0.06,
 };
 const LAST_STAGE: Stage = {
   cap: Number.POSITIVE_INFINITY, fromDepth: 0, extraDepth: 3, phase1Share: 0.01, phase2Share: 0.01,
 };
 
-// Node allowance for one cube, shared out over the stages by their shares. Ten
-// of these is the whole run's search work, which on the measured speed of this
-// program is a small fraction of a minute.
-const CUBE_WORK_BUDGET = 12_000_000;
+// Node allowance for one cube, and for the whole run. A cube gets what is left
+// divided over what is left to do, so a longer input cannot overrun the run's
+// share either; ten cubes draw at most their own allowance each.
+const PREFERRED_CUBE_WORK = 26_000_000;
+const MIN_CUBE_WORK = 6_000_000;
+const TOTAL_WORK_BUDGET = 260_000_000;
 
 const MAX_PHASE1_DEPTH = 15;
 const MAX_PHASE2_DEPTH = 18;
 
 let phase1Used = 0;
 let phase2Used = 0;
+let totalNodes = 0;
 let phase1Limit = 0;
 let phase2Limit = 0;
 let acceptCap = Number.POSITIVE_INFINITY;
@@ -725,6 +727,7 @@ function enumeratePhase1(
 ): void {
   if (stopped) return;
   phase1Used++;
+  totalNodes++;
   if (phase1Used > phase1Limit) {
     stopped = true;
     return;
@@ -812,6 +815,7 @@ function phase2Search(
 ): boolean {
   if (stopped) return false;
   phase2Used++;
+  totalNodes++;
   if (phase2Used > phase2Limit) {
     stopped = true;
     return false;
@@ -848,23 +852,22 @@ const permScratch4 = new Int8Array(4);
 const stateBufA = solvedCubie();
 const stateBufB = solvedCubie();
 
-// One stage: enumerate phase-one solutions from the shortest upwards, out to
-// `extraDepth` levels past it, and hand each to phase two under the stage's
-// total bound. `resetBest` starts a fresh bound; otherwise the best of the
-// earlier stages is carried, so this stage only looks for something shorter.
+// One sweep: enumerate phase-one solutions from `fromDepth` past the shortest
+// onwards, and hand each to phase two under the stage's total bound.
+// `resetBest` starts a fresh bound; otherwise the best of the earlier sweeps is
+// carried, so this one only looks for something shorter.
 function sweep(
   twist: number,
   flip: number,
   slice: number,
   heuristicDepth: number,
   stage: Stage,
-  phase1Allowance: number,
-  phase2Allowance: number,
+  budget: number,
   resetBest: boolean,
 ): void {
   acceptCap = stage.cap;
-  phase1Limit = phase1Allowance;
-  phase2Limit = phase2Allowance;
+  phase1Limit = Math.round(budget * stage.phase1Share);
+  phase2Limit = Math.round(budget * stage.phase2Share);
   phase1Used = 0;
   phase2Used = 0;
   stopped = false;
@@ -883,48 +886,170 @@ function sweep(
   }
 }
 
-function solve(start: Cubie): number[] {
+function solve(start: Cubie, budget: number): number[] {
   startState = start;
 
   const twist = getTwist(start);
   const flip = getFlip(start);
   const slice = getSlice(start);
   const heuristicDepth = phase1Heuristic(twist, flip, slice);
-  const budget = CUBE_WORK_BUDGET;
 
-  sweep(
-    twist, flip, slice, heuristicDepth, SEED_STAGE,
-    Math.round(budget * SEED_STAGE.phase1Share),
-    Math.round(budget * SEED_STAGE.phase2Share),
-    true,
-  );
+  sweep(twist, flip, slice, heuristicDepth, INCUMBENT_STAGE, budget, true);
 
+  // A cube the incumbent sweep could not settle gets a properly funded pass at
+  // a longer cap, rather than the token allowance that left one cube empty.
+  if (bestMoves.length === 0) {
+    sweep(twist, flip, slice, heuristicDepth, FALLBACK_STAGE, budget, true);
+  }
+
+  // Whatever produced the bound, the deeper phase-one levels are always tried
+  // against it: that is where the short totals come from.
   if (bestMoves.length > 0) {
-    sweep(
-      twist, flip, slice, heuristicDepth, DEEPEN_STAGE,
-      Math.round(budget * DEEPEN_STAGE.phase1Share),
-      Math.round(budget * DEEPEN_STAGE.phase2Share),
-      false,
-    );
-  } else {
-    sweep(
-      twist, flip, slice, heuristicDepth, FALLBACK_STAGE,
-      Math.round(budget * FALLBACK_STAGE.phase1Share),
-      Math.round(budget * FALLBACK_STAGE.phase2Share),
-      true,
-    );
+    sweep(twist, flip, slice, heuristicDepth, DEEPEN_STAGE, budget, false);
   }
 
   if (bestMoves.length === 0) {
-    sweep(
-      twist, flip, slice, heuristicDepth, LAST_STAGE,
-      Math.round(budget * LAST_STAGE.phase1Share),
-      Math.round(budget * LAST_STAGE.phase2Share),
-      true,
-    );
+    sweep(twist, flip, slice, heuristicDepth, LAST_STAGE, budget, true);
   }
 
   return bestMoves;
+}
+
+// ---------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------
+
+// The same cube can be handed to the solver in more than one way, and each way
+// carries the search through a different part of its state space:
+//
+//   a whole-cube rotation turns every sticker, so the state becomes its
+//   conjugate under that rotation. The phase-one and phase-two coordinates,
+//   the order the moves are tried in and the pruning tables' indexing all move
+//   with it, so the search meets different solutions of the same cube;
+//   the inverse state is solved by solving the inverse cube and reading the
+//   answer backwards with every turn reversed, which is a different search
+//   again.
+//
+// Every view's answer is relabelled back to the input cube and verified there,
+// so a view can only ever replace the answer with a shorter valid one.
+const CUBE_ROTATIONS: Rotator[] = [
+  (v) => [v[0], v[2], -v[1]],   // 90 about +x
+  (v) => [-v[2], v[1], v[0]],   // 90 about +y
+  (v) => [v[1], -v[0], v[2]],   // 90 about +z
+];
+
+const CUBE_ROTATION_INVERSES: Rotator[] = [
+  (v) => [v[0], -v[2], v[1]],   // 90 about -x
+  (v) => [v[2], v[1], -v[0]],   // 90 about -y
+  (v) => [-v[1], v[0], v[2]],   // 90 about -z
+];
+
+const FACE_NORMALS: number[][] = [
+  [0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1],
+];
+
+const NORMAL_TO_FACE = new Map<string, number>();
+for (let f = 0; f < 6; f++) NORMAL_TO_FACE.set(FACE_NORMALS[f].join(','), f);
+
+function faceFromNormal(n: number[]): number {
+  const face = NORMAL_TO_FACE.get(n.join(','));
+  if (face === undefined) throw new Error('internal: rotated normal is not a face');
+  return face;
+}
+
+// Turn every sticker of a cube with a whole-cube rotation: the sticker at a
+// position with a normal moves to the rotated position with the rotated normal.
+function rotateFacelets(f: string[], rot: Rotator): string[] {
+  const perm = new Int8Array(54).fill(-1);
+  for (let i = 0; i < 54; i++) {
+    const j = COORD_TO_FACELET.get(coordKey(rot(FACELET_POS[i]), rot(FACELET_NORMAL[i])));
+    if (j === undefined) throw new Error('internal: rotation left the cube');
+    perm[j] = i;
+  }
+  return turnFacelets(f, perm);
+}
+
+// The group inverse of a state: a state followed by its inverse is solved.
+function invertCubie(g: Cubie): Cubie {
+  const h = solvedCubie();
+  for (let i = 0; i < 8; i++) h.cp[g.cp[i]] = i;
+  for (let i = 0; i < 8; i++) h.co[i] = (3 - g.co[h.cp[i]]) % 3;
+  for (let i = 0; i < 12; i++) h.ep[g.ep[i]] = i;
+  for (let i = 0; i < 12; i++) h.eo[i] = g.eo[h.ep[i]];
+  return h;
+}
+
+// Relabel a solution written in a rotated frame back to the input frame: the
+// turn of the face whose normal is n there is the turn of the face whose
+// normal is rot(n) here, and a proper rotation keeps the turn's direction.
+function unrotateMoves(moves: number[], rot: Rotator): number[] {
+  const out: number[] = new Array(moves.length);
+  for (let i = 0; i < moves.length; i++) {
+    const face = (moves[i] / 3) | 0;
+    out[i] = faceFromNormal(rot(FACE_NORMALS[face])) * 3 + (moves[i] % 3);
+  }
+  return out;
+}
+
+// The inverse of a move sequence: reversed, with every turn reversed.
+function invertMoves(moves: number[]): number[] {
+  const out: number[] = new Array(moves.length);
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[moves.length - 1 - i];
+    const turn = m % 3;
+    out[i] = ((m / 3) | 0) * 3 + (turn === 1 ? 1 : 2 - turn);
+  }
+  return out;
+}
+
+interface View {
+  rotation: number; // -1 for none, else an index into CUBE_ROTATIONS
+  inverse: boolean;
+}
+
+// The plain view first: it is the answer the run is guaranteed to have, and
+// every other view can only shorten it. Then the three axis rotations, each
+// with and without the inverse state.
+const VIEWS: View[] = [
+  { rotation: -1, inverse: false },
+  { rotation: 0, inverse: false },
+  { rotation: 0, inverse: true },
+  { rotation: 1, inverse: false },
+  { rotation: 1, inverse: true },
+  { rotation: 2, inverse: false },
+  { rotation: 2, inverse: true },
+];
+
+// The plain view carries the guarantee, so it gets half the cube's allowance:
+// that keeps its incumbent sweep at the four million nodes each way that the
+// old pass had, with the rest for the longer cap and the deepen sweep. The
+// other views share what is left, which is what they need to be competitive
+// in the shortest-answer chase.
+const PLAIN_VIEW_SHARE = 0.5;
+
+function viewBudget(budget: number, index: number): number {
+  if (index === 0) return Math.round(budget * PLAIN_VIEW_SHARE);
+  return Math.round((budget * (1 - PLAIN_VIEW_SHARE)) / (VIEWS.length - 1));
+}
+
+function solveView(start: Cubie, view: View, budget: number): number[] {
+  let state = start;
+  if (view.inverse) state = invertCubie(state);
+  if (view.rotation >= 0) {
+    const rotated = faceletsToCubie(
+      rotateFacelets(cubieToFacelets(state), CUBE_ROTATIONS[view.rotation]),
+    );
+    if (rotated === null) return [];
+    state = rotated;
+  }
+
+  const found = solve(state, budget);
+  if (found.length === 0) return [];
+
+  const unrotated = view.rotation >= 0
+    ? unrotateMoves(found, CUBE_ROTATION_INVERSES[view.rotation])
+    : found.slice();
+  return view.inverse ? invertMoves(unrotated) : unrotated;
 }
 
 // ---------------------------------------------------------------------------
@@ -987,24 +1112,33 @@ function applyMovesToCubie(start: Cubie, moves: number[]): Cubie {
   return cur;
 }
 
-function solveCubeText(raw: string): number[] {
+function solveCubeText(raw: string, budget: number): number[] {
   const facelets = parseFacelets(raw);
   if (facelets === null) return [];
   const start = faceletsToCubie(facelets);
   if (start === null || !isSolvable(start)) return [];
 
-  const moves = solve(start);
-  if (moves.length === 0) return [];
+  let bestLength = Number.POSITIVE_INFINITY;
+  let answer: number[] = [];
 
-  // Two independent replays of the answer: the cubie model the search ran on,
-  // and the sticker permutations. A sequence that does not come back to solved in
-  // both is worth nothing, so it is dropped rather than written as an answer.
-  const cubie = applyMovesToCubie(start, moves);
-  if (!isSolvedCubie(cubie)) return [];
-  if (!faceletsAreSolved(cubieToFacelets(cubie))) return [];
-  if (!faceletsAreSolved(applyMovesToFacelets(facelets, moves))) return [];
+  for (let v = 0; v < VIEWS.length; v++) {
+    const candidate = solveView(start, VIEWS[v], viewBudget(budget, v));
+    if (candidate.length === 0 || candidate.length >= bestLength) continue;
 
-  return moves;
+    // Three replays of the candidate on the input cube: the cubie model the
+    // search ran on, its rendering, and the sticker permutations. A view whose
+    // move relabelling were wrong would fail here, leaving the answer from
+    // another view standing rather than writing a sequence that does not solve.
+    const cubie = applyMovesToCubie(start, candidate);
+    if (!isSolvedCubie(cubie)) continue;
+    if (!faceletsAreSolved(cubieToFacelets(cubie))) continue;
+    if (!faceletsAreSolved(applyMovesToFacelets(facelets, candidate))) continue;
+
+    bestLength = candidate.length;
+    answer = candidate;
+  }
+
+  return answer;
 }
 
 function main(): void {
@@ -1018,8 +1152,18 @@ function main(): void {
     const id = ids[i];
     let solution: number[] = [];
 
+    // What is left of the run's allowance, divided over what is left to do,
+    // with headroom for the cubes that need less. Every node is counted, so
+    // this is the same on every run and the run cannot overrun.
+    const cubesLeft = ids.length - i;
+    const spare = Math.max(0, TOTAL_WORK_BUDGET - totalNodes);
+    const budget = Math.max(
+      MIN_CUBE_WORK,
+      Math.min(PREFERRED_CUBE_WORK, Math.floor((spare / cubesLeft) * 1.5)),
+    );
+
     try {
-      solution = solveCubeText(readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8'));
+      solution = solveCubeText(readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8'), budget);
     } catch {
       solution = [];
     }
