@@ -1,15 +1,14 @@
 // Deterministic two-phase (Kociemba) Rubik's cube solver.
 //
 // Notation
-//   cube.txt holds the 54 stickers in the standard URFDLB order:
-//     U1..U9 R1..R9 F1..F9 D1..D9 L1..L9 B1..B9
-//   read left-to-right, top-to-bottom on each face of the flattened net
-//     U above F, R right of F, L left of F, B right of R, D below F.
+//   cube.txt holds the 54 stickers of the faces U, R, F, D, L, B, nine each,
+//   row by row as seen from outside the cube: the U picture has F at the bottom,
+//   the D picture has F at the top, R is drawn right of F and B right of R.
 //   The stickers are letters. Which letter names which face is taken from the
 //   six centres, so any colour scheme (URFDLB, WRGYOB, ...) parses correctly.
 //   The 18 moves are the face turns U R F D L B, each optionally followed by
-//   "2" (half turn) or "'" (counter-clockwise): U U2 U' R R2 R' F F2 F' D D2 D'
-//   L L2 L' B B2 B'.
+//   "2" (half turn) or "'" (counter-clockwise): U U2 U' R R2 R' F F2 F'
+//   D D2 D' L L2 L' B B2 B'.
 //
 // Everything is deterministic: no clock is read and no randomness is used. Work
 // is bounded by fixed node budgets, never by elapsed time, so a cube always
@@ -61,9 +60,9 @@ for (let i = 0; i < 54; i++) {
 }
 
 // A quarter turn of a face, as a rotation of the 3D position and of the sticker
-// normal. Each one turns that face clockwise seen from outside the cube, which
-// is the convention the checker replays. Derived from the corner cycles the
-// cubie tables imply: URF->UFL->ULB->UBR, DFR->URF->UBR->DRB, URF->DFR->DLF->UFL,
+// normal. Each one turns that face clockwise seen from outside the cube, which is
+// the convention the checker replays. Derived from the corner cycles the cubie
+// tables imply: URF->UFL->ULB->UBR, DFR->URF->UBR->DRB, URF->DFR->DLF->UFL,
 // DFR->DRB->DBL->DLF, UFL->DLF->DBL->ULB, ULB->DBL->DRB->UBR.
 type Rotator = (v: number[]) => number[];
 
@@ -259,6 +258,35 @@ function faceletsToCubie(f: string[]): Cubie | null {
   return c;
 }
 
+// Cubie state -> facelet stickers. This is the exact inverse of
+// faceletsToCubie: the up/down sticker of a corner sits at triple position
+// `co`, the other two follow it in order, and an edge with eo = 1 has its two
+// stickers swapped. Rendering a state and parsing it again gives the state back.
+function cubieToFacelets(c: Cubie): string[] {
+  const out: string[] = new Array(54);
+  for (let i = 0; i < 8; i++) {
+    const j = c.cp[i];
+    const ori = c.co[i];
+    const triple = CORNER_FACELET[i];
+    const colors = CORNER_COLOR[j];
+    for (let n = 0; n < 3; n++) out[triple[(n + ori) % 3]] = colors[n];
+  }
+  for (let i = 0; i < 12; i++) {
+    const j = c.ep[i];
+    const ori = c.eo[i];
+    const pair = EDGE_FACELET[i];
+    const colors = EDGE_COLOR[j];
+    for (let n = 0; n < 2; n++) out[pair[(n + ori) % 2]] = colors[n];
+  }
+  return out;
+}
+
+function isSolvedCubie(c: Cubie): boolean {
+  for (let i = 0; i < 8; i++) if (c.cp[i] !== i || c.co[i] !== 0) return false;
+  for (let i = 0; i < 12; i++) if (c.ep[i] !== i || c.eo[i] !== 0) return false;
+  return true;
+}
+
 function isSolvable(c: Cubie): boolean {
   let cornerParity = 0;
   for (let i = 0; i < 8; i++) for (let j = 0; j < i; j++) if (c.cp[j] > c.cp[i]) cornerParity ^= 1;
@@ -280,18 +308,52 @@ function isSolvable(c: Cubie): boolean {
 const SOLVED_FACELETS: string[] = [];
 for (let i = 0; i < 54; i++) SOLVED_FACELETS.push(faceOfFacelet(i));
 
+function turnFacelets(start: string[], perm: Int8Array): string[] {
+  const next = new Array<string>(54);
+  for (let j = 0; j < 54; j++) next[j] = start[perm[j]];
+  return next;
+}
+
 const MOVE_CUBE: Cubie[] = [];
 for (let m = 0; m < 18; m++) {
-  const perm = MOVES_FACELET[m];
-  const turned = new Array<string>(54);
-  for (let j = 0; j < 54; j++) turned[j] = SOLVED_FACELETS[perm[j]];
-  const cc = faceletsToCubie(turned);
+  const cc = faceletsToCubie(turnFacelets(SOLVED_FACELETS, MOVES_FACELET[m]));
   if (cc === null) throw new Error('internal: move is not a cube');
   MOVE_CUBE.push(cc);
 }
 
 const MOVE_FACE: number[] = [];
 for (let m = 0; m < 18; m++) MOVE_FACE.push((m / 3) | 0);
+
+// The two identities that tie the cubie moves to the facelet permutations, for
+// every basic move: turning the solved stickers by the move and parsing them
+// (which is how MOVE_CUBE is built) must give a cube that renders back to
+// exactly those stickers, and parsing that rendering must give the same cube.
+// A violation would mean the search and the replay disagree, so it is fatal
+// rather than silently unverified.
+function checkMoveModel(): void {
+  for (let m = 0; m < 18; m++) {
+    const turned = turnFacelets(SOLVED_FACELETS, MOVES_FACELET[m]);
+    const cube = MOVE_CUBE[m];
+    const rendered = cubieToFacelets(cube);
+    for (let j = 0; j < 54; j++) {
+      if (rendered[j] !== turned[j]) {
+        throw new Error(`internal: move ${moveName(m)} renders sticker ${j} wrong`);
+      }
+    }
+    const back = faceletsToCubie(rendered);
+    if (back === null) throw new Error(`internal: move ${moveName(m)} does not parse`);
+    for (let i = 0; i < 8; i++) {
+      if (back.cp[i] !== cube.cp[i] || back.co[i] !== cube.co[i]) {
+        throw new Error(`internal: move ${moveName(m)} corner ${i} does not round-trip`);
+      }
+    }
+    for (let i = 0; i < 12; i++) {
+      if (back.ep[i] !== cube.ep[i] || back.eo[i] !== cube.eo[i]) {
+        throw new Error(`internal: move ${moveName(m)} edge ${i} does not round-trip`);
+      }
+    }
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Coordinates
@@ -339,8 +401,17 @@ function setFlip(c: Cubie, idx: number): void {
 }
 
 // Slice coordinate: which of the twelve edge slots hold a middle-layer edge
-// (FR, FL, BL, BR are cubies 8..11). Encoded as the rank of the 12-bit mask
-// among all masks with exactly four bits set.
+// (FR, FL, BL, BR are cubies 8..11). Slot i is represented by bit (11 - i), so
+// the solved placement - the four middle edges in the four middle slots - is
+// mask 0b1111, and its rank among the masks with four bits set is 0.
+//
+// This ordering matters. The pruning tables below are filled outwards from index
+// 0, and the phase-one search stops when both of them read 0, so index 0 must be
+// the placement phase one has to reach. With the bits the other way round the
+// "solved" value would be the rank of 0b111100000000, which is 494: the search
+// would stop with the middle edges stuck in four up/down slots, phase two would
+// then start from a state it cannot describe, and every answer it wrote down
+// would be moves that do not solve the cube.
 const SLICE_MASK_TO_ID = new Int16Array(4096).fill(-1);
 const SLICE_ID_TO_MASK = new Int16Array(SLICE_N);
 {
@@ -359,7 +430,7 @@ const SLICE_ID_TO_MASK = new Int16Array(SLICE_N);
 
 function getSlice(c: Cubie): number {
   let mask = 0;
-  for (let i = 0; i < 12; i++) if (c.ep[i] >= 8) mask |= 1 << i;
+  for (let i = 0; i < 12; i++) if (c.ep[i] >= 8) mask |= 1 << (11 - i);
   return SLICE_MASK_TO_ID[mask];
 }
 
@@ -367,9 +438,7 @@ function setSlice(c: Cubie, idx: number): void {
   const mask = SLICE_ID_TO_MASK[idx];
   let sliceEdge = 8;
   let otherEdge = 0;
-  for (let i = 0; i < 12; i++) {
-    c.ep[i] = (mask & (1 << i)) !== 0 ? sliceEdge++ : otherEdge++;
-  }
+  for (let i = 0; i < 12; i++) c.ep[i] = (mask & (1 << (11 - i))) !== 0 ? sliceEdge++ : otherEdge++;
 }
 
 // Lehmer-code rank of a permutation of 0..n-1.
@@ -453,7 +522,7 @@ function buildMoveTables(): void {
     for (let m = 0; m < 18; m++) {
       const ep = MOVE_CUBE[m].ep;
       let mask = 0;
-      for (let k = 0; k < 12; k++) if (scratch.ep[ep[k]] >= 8) mask |= 1 << k;
+      for (let k = 0; k < 12; k++) if (scratch.ep[ep[k]] >= 8) mask |= 1 << (11 - k);
       sliceMove[base + m] = SLICE_MASK_TO_ID[mask];
     }
   }
@@ -469,9 +538,9 @@ function buildMoveTables(): void {
     }
   }
 
-  // The two phase-two permutation tables are only ever read from states in
-  // which the up/down edges already sit in the up/down slots and the middle
-  // edges in the middle slots, which every phase-two move preserves.
+  // The two phase-two permutation tables are only ever read from states in which
+  // the up/down edges already sit in the up/down slots and the middle edges in
+  // the middle slots, which every phase-two move preserves.
   for (let i = 0; i < EDGE_PERM_N; i++) {
     permFromIndex(i, 8, perm);
     for (let k = 0; k < 8; k++) scratch.ep[k] = perm[k];
@@ -563,43 +632,42 @@ function buildPruningTables(): void {
 // Search
 // ---------------------------------------------------------------------------
 
-// Work allowances, counted in expanded nodes. They are determinism guards, not
-// time limits: the same cube always gets the same answer, and the whole ten-cube
-// set draws a fixed amount of work.
+// Work is counted in expanded nodes, so a cube always gets the same answer and
+// the whole ten-cube set draws a fixed amount of work. A pass accepts solutions
+// up to `cap` moves and has a node allowance; whatever it finds short of that cap
+// is a bonus.
 //
-// The running totals are split at the moment the first solution is recorded.
-// Finding that first solution is the only step whose cost cannot be predicted,
-// so it gets the generous "seek" allowance; the search for better solutions is
-// then capped tightly. Without the split, a single unbounded phase-two search
-// deepening towards eighteen moves dominated the whole run.
-const PHASE1_SEEK_BUDGET = 4_000_000;
-const PHASE1_NODE_BUDGET = 1_200_000;
-const PHASE2_SEEK_BUDGET = 3_000_000;
-const PHASE2_NODE_BUDGET = 3_000_000;
-// Absolute ceiling on the work one cube may cost, across every pass. Ten of
-// these plus the tables stay comfortably inside a minute even on a slow host.
-const CUBE_WORK_CAP = 8_000_000;
-const MAX_PHASE1_DEPTH = 20;
+// The first pass is the working case: a two-phase search almost always reaches a
+// twenty-one move answer quickly, and the rest of its allowance goes on
+// shortening that answer. Later passes only run when an earlier one found nothing,
+// so a hard cube still gets an answer instead of an empty file.
+interface SolvePass {
+  cap: number;
+  phase1Work: number;
+  phase2Work: number;
+}
+
+const PASSES: SolvePass[] = [
+  { cap: 21, phase1Work: 4_000_000, phase2Work: 4_000_000 },
+  { cap: 27, phase1Work: 1_500_000, phase2Work: 1_500_000 },
+  { cap: Number.POSITIVE_INFINITY, phase1Work: 2_000_000, phase2Work: 2_000_000 },
+];
+
+const MAX_PHASE1_DEPTH = 15;
 const MAX_PHASE2_DEPTH = 18;
 
-let phase1Nodes = 0;
-let phase2Nodes = 0;
-let cubeWork = 0;
-let phase1Ref = 0;
-let phase2Ref = 0;
-let phase1Solutions = 0;
-let exhausted = false;
-let found = false;
-// `bestLength` is the true best so far; `bound` is what a solution has to beat.
-// The first pass seeds `bound` with a reachable total so that no early search is
-// allowed to deep-dive; see solve().
-let bestLength = Number.POSITIVE_INFINITY;
-let bound = Number.POSITIVE_INFINITY;
+let phase1Used = 0;
+let phase2Used = 0;
+let phase1Limit = 0;
+let phase2Limit = 0;
+let acceptCap = Number.POSITIVE_INFINITY;
+let stopped = false;
+let bestTotal = Number.POSITIVE_INFINITY;
 let bestMoves: number[] = [];
 let startState: Cubie = solvedCubie();
 
-const phase1Path: number[] = new Array(32).fill(0);
-const phase2Path: number[] = new Array(32).fill(0);
+const phase1Path: number[] = new Array(MAX_PHASE1_DEPTH + 2).fill(0);
+const phase2Path: number[] = new Array(MAX_PHASE2_DEPTH + 2).fill(0);
 
 function phase1Heuristic(twist: number, flip: number, slice: number): number {
   const a = twistSliceDist[twist * SLICE_N + slice];
@@ -613,31 +681,28 @@ function phase2Heuristic(cornerPerm: number, edgePerm: number, slicePerm: number
   return a > b ? a : b;
 }
 
-type Phase1Sink = (length: number) => void;
-
-// Depth-first search over the three phase-one coordinates, calling the sink at
-// every complete phase-one solution of the requested length.
-function phase1Search(
+// Depth-first search over the three phase-one coordinates, calling
+// considerCandidate at every complete phase-one solution of exactly `remaining`
+// moves. Its goal - twist, flip and slice all zero - is reached exactly when
+// both phase-one pruning tables read zero, because they are filled from index 0
+// which is the solved placement.
+function enumeratePhase1(
   twist: number,
   flip: number,
   slice: number,
   remaining: number,
   lastFace: number,
   depth: number,
-  sink: Phase1Sink,
 ): void {
-  phase1Nodes++;
-  cubeWork++;
-  const phase1Used = phase1Nodes - phase1Ref;
-  if (cubeWork > CUBE_WORK_CAP || phase1Used > (found ? PHASE1_NODE_BUDGET : PHASE1_SEEK_BUDGET)) {
-    exhausted = true;
+  if (stopped) return;
+  phase1Used++;
+  if (phase1Used > phase1Limit) {
+    stopped = true;
     return;
   }
-
   if (phase1Heuristic(twist, flip, slice) > remaining) return;
-
   if (remaining === 0) {
-    sink(depth);
+    considerCandidate(depth);
     return;
   }
 
@@ -656,13 +721,58 @@ function phase1Search(
     if (phase1Heuristic(nt, nf, ns) > remaining - 1) continue;
 
     phase1Path[depth] = m;
-    phase1Search(nt, nf, ns, remaining - 1, face, depth + 1, sink);
-    if (exhausted) return;
+    enumeratePhase1(nt, nf, ns, remaining - 1, face, depth + 1);
+    if (stopped) return;
   }
 }
 
-// Iterative-deepening search of the second phase. Returns true when a solution
-// of at most `remaining` moves exists, leaving it in phase2Path.
+// Hand one phase-one solution to phase two. The state phase two starts from is
+// replayed on the cube, and its three permutation coordinates are read off it;
+// that is only meaningful because the slice coordinate above guarantees the four
+// middle edges are back in the middle slots.
+function considerCandidate(phase1Length: number): void {
+  if (stopped) return;
+
+  let cur = stateBufA;
+  let next = stateBufB;
+  copyCubie(cur, startState);
+  for (let i = 0; i < phase1Length; i++) {
+    multiplyInto(next, cur, MOVE_CUBE[phase1Path[i]]);
+    const swap = cur;
+    cur = next;
+    next = swap;
+  }
+
+  const cornerPerm = permIndex(cur.cp, 8);
+  for (let k = 0; k < 8; k++) permScratch[k] = cur.ep[k];
+  const edgePerm = permIndex(permScratch, 8);
+  for (let k = 0; k < 4; k++) permScratch4[k] = cur.ep[8 + k] - 8;
+  const slicePerm = permIndex(permScratch4, 4);
+
+  const lower = phase2Heuristic(cornerPerm, edgePerm, slicePerm);
+  const limit = Math.min(MAX_PHASE2_DEPTH, acceptCap - phase1Length, bestTotal - 1 - phase1Length);
+  if (limit < lower) return;
+
+  const lastFace = phase1Length > 0 ? MOVE_FACE[phase1Path[phase1Length - 1]] : -1;
+
+  for (let length = lower; length <= limit; length++) {
+    if (phase2Search(cornerPerm, edgePerm, slicePerm, length, lastFace, 0)) {
+      const total = phase1Length + length;
+      if (total < bestTotal) {
+        bestTotal = total;
+        const combined: number[] = [];
+        for (let i = 0; i < phase1Length; i++) combined.push(phase1Path[i]);
+        for (let i = 0; i < length; i++) combined.push(phase2Path[i]);
+        bestMoves = combined;
+      }
+      return;
+    }
+    if (stopped) return;
+  }
+}
+
+// Depth-first search of the second phase at exactly `remaining` moves. Returns
+// true when it finds a solution, leaving it in phase2Path.
 function phase2Search(
   cornerPerm: number,
   edgePerm: number,
@@ -671,11 +781,10 @@ function phase2Search(
   lastFace: number,
   depth: number,
 ): boolean {
-  phase2Nodes++;
-  cubeWork++;
-  const phase2Used = phase2Nodes - phase2Ref;
-  if (cubeWork > CUBE_WORK_CAP || phase2Used > (found ? PHASE2_NODE_BUDGET : PHASE2_SEEK_BUDGET)) {
-    exhausted = true;
+  if (stopped) return false;
+  phase2Used++;
+  if (phase2Used > phase2Limit) {
+    stopped = true;
     return false;
   }
 
@@ -699,7 +808,7 @@ function phase2Search(
 
     phase2Path[depth] = m;
     if (phase2Search(nc, ne, ns, remaining - 1, face, depth + 1)) return true;
-    if (exhausted) return false;
+    if (stopped) return false;
   }
 
   return false;
@@ -710,104 +819,37 @@ const permScratch4 = new Int8Array(4);
 const stateBufA = solvedCubie();
 const stateBufB = solvedCubie();
 
-function handlePhase1Solution(phase1Length: number): void {
-  phase1Solutions++;
-  if (exhausted) return;
-
-  // Replay the phase-one path on the cube, alternating two preallocated states.
-  let cur = stateBufA;
-  let next = stateBufB;
-  copyCubie(cur, startState);
-  for (let i = 0; i < phase1Length; i++) {
-    multiplyInto(next, cur, MOVE_CUBE[phase1Path[i]]);
-    const swap = cur;
-    cur = next;
-    next = swap;
-  }
-
-  const cornerPerm = permIndex(cur.cp, 8);
-  for (let k = 0; k < 8; k++) permScratch[k] = cur.ep[k];
-  const edgePerm = permIndex(permScratch, 8);
-  for (let k = 0; k < 4; k++) permScratch4[k] = cur.ep[8 + k] - 8;
-  const slicePerm = permIndex(permScratch4, 4);
-
-  const lower = phase2Heuristic(cornerPerm, edgePerm, slicePerm);
-  if (phase1Length + lower >= bound) return;
-
-  const limit = Math.min(MAX_PHASE2_DEPTH, bound - 1 - phase1Length);
-  if (limit < lower) return;
-
-  const lastFace = phase1Length > 0 ? MOVE_FACE[phase1Path[phase1Length - 1]] : -1;
-
-  for (let length = lower; length <= limit; length++) {
-    if (phase2Search(cornerPerm, edgePerm, slicePerm, length, lastFace, 0)) {
-      const total = phase1Length + length;
-      if (total < bestLength) {
-        bestLength = total;
-        bound = total;
-        if (!found) {
-          found = true;
-          phase1Ref = phase1Nodes;
-          phase2Ref = phase2Nodes;
-        }
-        const combined: number[] = [];
-        for (let i = 0; i < phase1Length; i++) combined.push(phase1Path[i]);
-        for (let i = 0; i < length; i++) combined.push(phase2Path[i]);
-        bestMoves = combined;
-      }
-      return;
-    }
-    if (exhausted) return;
-  }
-}
-
-// The first pass only looks for solutions up to this many moves. Seeding the
-// bound with a reachable total keeps every phase-two search shallow, which is
-// what makes the whole run cheap; the later passes are a safety net, because a
-// two-phase search almost always has something within twenty-one.
-const ACCEPTANCE_CAPS = [21, 24, Number.POSITIVE_INFINITY];
-
 function solve(start: Cubie): number[] {
   startState = start;
-  cubeWork = 0;
-  phase1Ref = 0;
-  phase2Ref = 0;
 
   const twist = getTwist(start);
   const flip = getFlip(start);
   const slice = getSlice(start);
   const heuristicDepth = phase1Heuristic(twist, flip, slice);
 
-  for (let pass = 0; pass < ACCEPTANCE_CAPS.length; pass++) {
-    const cap = ACCEPTANCE_CAPS[pass];
-    bestLength = Number.POSITIVE_INFINITY;
-    bound = cap < Number.POSITIVE_INFINITY ? cap + 1 : Number.POSITIVE_INFINITY;
+  for (let p = 0; p < PASSES.length; p++) {
+    const pass = PASSES[p];
+    acceptCap = pass.cap;
+    phase1Limit = pass.phase1Work;
+    phase2Limit = pass.phase2Work;
+    phase1Used = 0;
+    phase2Used = 0;
+    bestTotal = Number.POSITIVE_INFINITY;
     bestMoves = [];
-    found = false;
-    exhausted = false;
-    phase1Nodes = 0;
-    phase2Nodes = 0;
-    phase1Ref = 0;
-    phase2Ref = 0;
-    phase1Solutions = 0;
+    stopped = false;
 
-    // The two pruning tables bound the phase-one length from below but are not
-    // exact, so climb until a phase-one solution really turns up, then keep
-    // climbing for two more levels to widen the pool of candidates. Every
-    // candidate still gets its phase two searched down to a minimum.
-    let solvedAt = -1;
+    // Three levels past the shortest phase one widen the pool of candidates
+    // enough that phase two can usually find a total of nineteen or better,
+    // while keeping the enumeration inside its node allowance.
+    const maxLength1 = Math.min(MAX_PHASE1_DEPTH, heuristicDepth + 3, acceptCap);
 
-    for (let length = heuristicDepth; length <= MAX_PHASE1_DEPTH; length++) {
-      if (exhausted) break;
-      if (length >= bound) break;
-      if (solvedAt >= 0 && length > solvedAt + 2) break;
-
-      const before = phase1Solutions;
-      phase1Search(twist, flip, slice, length, -1, 0, handlePhase1Solution);
-      if (solvedAt < 0 && phase1Solutions > before) solvedAt = length;
+    for (let length1 = heuristicDepth; length1 <= maxLength1; length1++) {
+      if (stopped) break;
+      if (length1 >= bestTotal) break;
+      enumeratePhase1(twist, flip, slice, length1, -1, 0);
     }
 
-    if (found) return bestMoves;
+    if (bestMoves.length > 0) return bestMoves;
   }
 
   return [];
@@ -842,14 +884,11 @@ function parseFacelets(raw: string): string[] | null {
 
 // Turn the stickers of a parsed cube by a list of moves, one face turn at a
 // time. This is the independent check on everything above: it never touches the
-// cubie model, the coordinates or the tables.
+// cubie model, the coordinates or the tables, only the sticker permutations.
 function applyMovesToFacelets(start: string[], moves: number[]): string[] {
   let cur = start.slice();
   for (let k = 0; k < moves.length; k++) {
-    const perm = MOVES_FACELET[moves[k]];
-    const next = new Array<string>(54);
-    for (let j = 0; j < 54; j++) next[j] = cur[perm[j]];
-    cur = next;
+    cur = turnFacelets(cur, MOVES_FACELET[moves[k]]);
   }
   return cur;
 }
@@ -862,6 +901,20 @@ function faceletsAreSolved(f: string[]): boolean {
   return true;
 }
 
+// Replay a list of moves on a cubie state.
+function applyMovesToCubie(start: Cubie, moves: number[]): Cubie {
+  let cur = solvedCubie();
+  let next = solvedCubie();
+  copyCubie(cur, start);
+  for (let i = 0; i < moves.length; i++) {
+    multiplyInto(next, cur, MOVE_CUBE[moves[i]]);
+    const swap = cur;
+    cur = next;
+    next = swap;
+  }
+  return cur;
+}
+
 function solveCubeText(raw: string): number[] {
   const facelets = parseFacelets(raw);
   if (facelets === null) return [];
@@ -869,16 +922,22 @@ function solveCubeText(raw: string): number[] {
   if (start === null || !isSolvable(start)) return [];
 
   const moves = solve(start);
+  if (moves.length === 0) return [];
 
-  // Replay the answer on the parsed stickers before it is written. A sequence
-  // that does not come back to solved is worth nothing, so it is dropped rather
-  // than emitted as if it were an answer.
+  // Two independent replays of the answer: the cubie model the search ran on,
+  // and the sticker permutations. A sequence that does not come back to solved in
+  // both is worth nothing, so it is dropped rather than written as an answer.
+  const cubie = applyMovesToCubie(start, moves);
+  if (!isSolvedCubie(cubie)) return [];
+  if (!faceletsAreSolved(cubieToFacelets(cubie))) return [];
   if (!faceletsAreSolved(applyMovesToFacelets(facelets, moves))) return [];
+
   return moves;
 }
 
 function main(): void {
   buildMoveTables();
+  checkMoveModel();
   buildPruningTables();
 
   const ids = readdirSync(INPUT_DIR).sort();
